@@ -401,6 +401,38 @@ function isHoliday(date) {
 }
 
 // =============================================================================
+// LUNCH SPECIAL WINDOW
+// =============================================================================
+
+// Lunch specials: Mon-Fri 11am-2pm, judged in SHOP time (America/New_York),
+// not the device's time zone. menuOpen drives the menu; checkoutOpen adds a
+// short grace period so someone already paying at 1:59 isn't blocked at 2:01.
+// The server enforces the same rule (lunch-window.js) before any charge.
+const LUNCH_GRACE_MINUTES = 5;
+function getLunchStatus(now = new Date()) {
+  let day, minutes;
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    }).formatToParts(now);
+    const get = (type) => (parts.find(p => p.type === type) || {}).value;
+    day = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(get('weekday'));
+    minutes = (Number(get('hour')) % 24) * 60 + Number(get('minute'));
+    if (day < 0 || !Number.isFinite(minutes)) throw new Error('unreadable time parts');
+  } catch (e) {
+    day = now.getDay();
+    minutes = now.getHours() * 60 + now.getMinutes();
+  }
+  const weekday = day >= 1 && day <= 5;
+  return {
+    menuOpen: weekday && minutes >= 11 * 60 && minutes < 14 * 60,
+    checkoutOpen: weekday && minutes >= 11 * 60 && minutes < 14 * 60 + LUNCH_GRACE_MINUTES,
+  };
+}
+const isLunchSpecialItem = (item) => !!item && Array.isArray(item.mods) && item.mods.includes('Lunch Special');
+const LUNCH_ENDED_MESSAGE = 'Lunch specials are available Mon-Fri 11am-2pm.';
+
+// =============================================================================
 // STORE STATUS
 // =============================================================================
 
@@ -578,12 +610,7 @@ function GeorgesPizza() {
   const [siteMessage, setSiteMessage] = useState('');
   const [siteStatusLoaded, setSiteStatusLoaded] = useState(false);
   const [deliveryConfig, setDeliveryConfig] = useState({ fee: 0, minimum: 15 });
-  const [lunchAvailable, setLunchAvailable] = useState(() => {
-    const now = new Date();
-    const day = now.getDay();
-    const hour = now.getHours();
-    return day >= 1 && day <= 5 && hour >= 11 && hour < 14;
-  });
+  const [lunchAvailable, setLunchAvailable] = useState(() => getLunchStatus().menuOpen);
   
   // Check site status from GitHub (maintenance mode toggle)
   useEffect(() => {
@@ -625,12 +652,7 @@ function GeorgesPizza() {
   
   // Update lunch availability every minute
   useEffect(() => {
-    const checkLunch = () => {
-      const now = new Date();
-      const day = now.getDay();
-      const hour = now.getHours();
-      setLunchAvailable(day >= 1 && day <= 5 && hour >= 11 && hour < 14);
-    };
+    const checkLunch = () => setLunchAvailable(getLunchStatus().menuOpen);
     const interval = setInterval(checkLunch, 60000);
     return () => clearInterval(interval);
   }, []);
@@ -1912,7 +1934,15 @@ function GeorgesPizza() {
         <LunchSpecialCustomizer
           item={lunchCustomizing}
           onClose={() => setLunchCustomizing(null)}
-          onAdd={(item) => { addToCart(item); setLunchCustomizing(null); }}
+          onAdd={(item) => {
+            // The customizer can be left open past the cutoff — recheck on Add.
+            if (!getLunchStatus().checkoutOpen) {
+              setLunchCustomizing(null);
+              return alert(LUNCH_ENDED_MESSAGE + ' Please order from our regular menu.');
+            }
+            addToCart(item);
+            setLunchCustomizing(null);
+          }}
         />
       )}
 
@@ -6308,6 +6338,22 @@ function CheckoutView({ cart, onRemove, onBack, onNavigateToCategory, onOrderSuc
     setOrderType(newType);
   };
   const [scheduleType, setScheduleType] = useState('asap'); // 'asap' or 'scheduled'
+
+  // Lunch cutoff at checkout: a special added before 2pm must not be payable
+  // later from a tab left open (incident 2026-12-29). Rechecked every 15s and
+  // again at the Pay tap; lunchServerBlocked is set when the SERVER refuses
+  // (its clock wins over this device's).
+  const [lunchCheckoutOpen, setLunchCheckoutOpen] = useState(() => getLunchStatus().checkoutOpen);
+  const [lunchServerBlocked, setLunchServerBlocked] = useState(0); // time of the server's refusal, 0 = none
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setLunchCheckoutOpen(getLunchStatus().checkoutOpen);
+      // A server refusal only holds for 5 minutes; the server rechecks on every Pay tap anyway.
+      setLunchServerBlocked(t => (t && Date.now() - t > 5 * 60 * 1000) ? 0 : t);
+    }, 15000);
+    return () => clearInterval(interval);
+  }, []);
+  const expiredLunchItems = (!lunchCheckoutOpen || lunchServerBlocked) ? cart.filter(isLunchSpecialItem) : [];
   const [scheduledDate, setScheduledDate] = useState('');
   const [scheduledTime, setScheduledTime] = useState('');
   const estimate = orderType === 'pickup' ? '~15 minutes' : (orderType === 'delivery' ? '35-45 minutes' : '');
@@ -6335,7 +6381,10 @@ function CheckoutView({ cart, onRemove, onBack, onNavigateToCategory, onOrderSuc
   const finalTotal = subtotalAfterDiscount + deliveryFeeAfterDiscount + tax + (orderType === 'delivery' ? driverTip : 0);
 
   // Check if delivery minimum is met (waived during lunch hours Mon-Fri 11am-2pm)
-  const isBelowDeliveryMinimum = orderType === 'delivery' && !lunchAvailable && subtotal < deliveryMinimum;
+  // The waiver also covers the checkout grace period for a cart holding a lunch
+  // special, so a $10 delivery special isn't locked out at 2:00 by the minimum.
+  const lunchGraceActive = lunchCheckoutOpen && !lunchServerBlocked && cart.some(isLunchSpecialItem);
+  const isBelowDeliveryMinimum = orderType === 'delivery' && !lunchAvailable && !lunchGraceActive && subtotal < deliveryMinimum;
   const amountNeededForMinimum = deliveryMinimum - subtotal;
 
   // Stripe state
@@ -6658,6 +6707,12 @@ function CheckoutView({ cart, onRemove, onBack, onNavigateToCategory, onOrderSuc
       if (isBelowDeliveryMinimum) return alert(`Delivery minimum is $${deliveryMinimum}. Please add more items or switch to pickup.`);
     }
     if (cart.length === 0) return alert('Your cart is empty');
+
+    // Lunch cutoff, rechecked at the moment of the Pay tap (not the 15s timer).
+    if (cart.some(isLunchSpecialItem) && (lunchServerBlocked || !getLunchStatus().checkoutOpen)) {
+      setLunchCheckoutOpen(false);
+      return alert(LUNCH_ENDED_MESSAGE + ' Please remove the lunch special from your cart to continue.');
+    }
     
     // Check ASAP when store is closed (or past the last-order cutoff)
     if (scheduleType === 'asap' && !storeStatus.isOpen) {
@@ -6734,9 +6789,10 @@ function CheckoutView({ cart, onRemove, onBack, onNavigateToCategory, onOrderSuc
         // Save order data to SERVER before payment in case of redirect (CashApp, Venmo, etc.)
         // If payment method requires redirect, page reloads and all React state is lost.
         // The server holds the order data and the webhook completes it when payment succeeds.
+        let lunchRefusal = null;
         if (paymentIntentIdRef.current) {
           try {
-            await fetch(`${API_URL}/api/pending-orders`, {
+            const pendingRes = await fetch(`${API_URL}/api/pending-orders`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -6744,9 +6800,22 @@ function CheckoutView({ cart, onRemove, onBack, onNavigateToCategory, onOrderSuc
                 orderData,
               }),
             });
+            // The server refuses (409) an expired lunch special BEFORE any charge.
+            if (pendingRes.status === 409) {
+              const pendingData = await pendingRes.json().catch(() => ({}));
+              if (pendingData.code === 'LUNCH_EXPIRED') {
+                lunchRefusal = pendingData.error || (LUNCH_ENDED_MESSAGE + ' Please remove the lunch special from your cart to continue.');
+              }
+            }
           } catch (e) {
             console.error('[PENDING] Failed to save pending order to server:', e);
           }
+        }
+        if (lunchRefusal) {
+          setLunchServerBlocked(Date.now());
+          setCardError(lunchRefusal);
+          setProcessing(false);
+          return;
         }
         // Also keep sessionStorage as a fallback
         try { sessionStorage.setItem('gp2_pending_order', JSON.stringify(orderData)); } catch (e) {}
@@ -6770,6 +6839,12 @@ function CheckoutView({ cart, onRemove, onBack, onNavigateToCategory, onOrderSuc
               }),
             });
             const syncData = await syncRes.json();
+            if (syncData.code === 'LUNCH_EXPIRED') {
+              setLunchServerBlocked(Date.now());
+              setCardError(syncData.error || (LUNCH_ENDED_MESSAGE + ' Please remove the lunch special from your cart to continue.'));
+              setProcessing(false);
+              return;
+            }
             if (!syncData.success || (typeof syncData.amount === 'number' && syncData.amount !== expectedAmount)) {
               console.error('[TIP-FIX] Pre-confirm sync mismatch: expected', expectedAmount, 'stripe', syncData.amount);
               setCardError('Could not finalize order total. Please try again.');
@@ -7586,10 +7661,25 @@ function CheckoutView({ cart, onRemove, onBack, onNavigateToCategory, onOrderSuc
         )}
       </div>
 
+      {expiredLunchItems.length > 0 && (
+        <div role="alert" style={{ marginTop: 16, padding: 12, background: '#FFF4E5', border: '2px solid #C41E3A', borderRadius: 6, fontSize: 14 }}>
+          <div style={{ fontWeight: 'bold', marginBottom: 6 }}>Lunch specials ended at 2pm</div>
+          <div style={{ marginBottom: 8 }}>
+            Please remove {expiredLunchItems.length === 1 ? 'this item' : 'these items'} to continue. You can order the same food from our regular menu.
+          </div>
+          {expiredLunchItems.map(item => (
+            <div key={item.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginTop: 6 }}>
+              <span>{item.name}</span>
+              <button type="button" onClick={() => { onRemove(item.id); setCardError(''); }} style={{ background: 'white', border: '1px solid #C41E3A', color: '#C41E3A', borderRadius: 4, padding: '6px 12px', cursor: 'pointer', fontSize: 13, fontWeight: 'bold', whiteSpace: 'nowrap' }}>Remove</button>
+            </div>
+          ))}
+        </div>
+      )}
+
       <button type="button"
         className="btn-red" 
         onClick={handleCheckout} 
-        disabled={processing || cart.length === 0 || (orderType === 'delivery' && zipError === 'outside') || isBelowDeliveryMinimum || (!testMode && !clientSecret)}
+        disabled={processing || cart.length === 0 || expiredLunchItems.length > 0 || (orderType === 'delivery' && zipError === 'outside') || isBelowDeliveryMinimum || (!testMode && !clientSecret)}
         style={{ width: '100%', marginTop: 16, padding: 14, fontSize: 16 }}
       >
         {processing ? 'Processing Payment...' : (testMode ? `Place Test Order ($${finalTotal.toFixed(2)})` : `Pay $${finalTotal.toFixed(2)}`)}
